@@ -13,10 +13,12 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "conductor/common/types.h"
 #include "conductor/kvevent/engine_version.h"
+#include "conductor/prefixindex/layout_parser.h"
 #include "conductor/prefixindex/prefix_indexer.h"
 #include "conductor/prefixindex/cache_layout.h"
 #include "conductor/zmq/event_type.h"
@@ -199,6 +201,12 @@ class EventManager {
     // never fails as a whole.
     void Start(const EngineVersionSnapshot& versions = {});
 
+    // Declares a `sglang-hybrid-v1` cache layout per statically configured
+    // service, keyed by MakeServiceKey(instance_id, tenant_id, dp_rank).
+    // Call before Start(); a context adopts the declared layout only when
+    // every configured publisher of that ContextKey declares the same one.
+    void SetDeploymentDeclarations(std::map<std::string, std::string> declarations);
+
     // Internal metadata, intentionally excluded from the HTTP/RPC service
     // descriptors. Dynamic registrations without a probe use the defaults.
     std::optional<EngineVersionInfo> GetEngineVersion(
@@ -251,10 +259,20 @@ class EventManager {
 
     void RegisterHttpHandlers();
 
+    // Resolves the declared layouts of all configured services. A context is
+    // declared only when every one of its publishers declares the same
+    // deployment; otherwise it keeps the ordinary full-prefix path.
+    void ResolveDeclaredContexts();
+
     prefixindex::PrefixCacheTable indexer_;
     std::vector<common::ServiceConfig> services_;
     int http_server_port_;
     int rpc_server_port_;
+
+    std::map<std::string, std::string> declarations_;
+    std::map<std::string, prefixindex::SglangDeclaration>
+        resolved_declarations_;
+    std::unordered_set<prefixindex::ContextKey> declared_contexts_;
 
     // Concurrent-map fields, guarded by mu_ alongside services_.
     std::unordered_map<std::string, std::shared_ptr<zmq::ZMQClient>>

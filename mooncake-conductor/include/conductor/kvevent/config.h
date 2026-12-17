@@ -15,6 +15,10 @@ struct StaticServiceConfig {
     // nullopt means a legacy config; an empty value is a configured but
     // invalid address. Neither case prevents subscribing to KV events.
     std::optional<std::string> engine_http_base_url;
+    // A `sglang-hybrid-v1` declaration that certifies the deployment's
+    // complete cache-group and object layout. nullopt leaves the context on
+    // the ordinary full-prefix path.
+    std::optional<std::string> cache_layout;
 };
 
 // Loads the static service list from CONDUCTOR_CONFIG_PATH (default
@@ -32,6 +36,10 @@ struct StaticServiceConfig {
 //    max_blocks_per_context field; an absent field keeps the caller's
 //    incoming value, 0 disables capacity eviction, and a negative or
 //    non-integer value logs an error and exits(1).
+//  - a service's cache_layout (declaration text or object) or
+//    cache_layout_path (file contents) becomes its cache_layout declaration;
+//    an unreadable or conflicting value logs an error and leaves the service
+//    without one.
 std::vector<StaticServiceConfig> ParseConfig(
     int* http_server_port, int* rpc_server_port,
     size_t* max_blocks_per_context = nullptr);

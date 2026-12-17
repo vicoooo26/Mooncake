@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 
@@ -233,6 +234,46 @@ bool ParseCacheGroup(const Json::Value& raw,
     return true;
 }
 
+// An unreadable or malformed declaration leaves the service configured
+// without one: the context then stays on the ordinary full-prefix path.
+std::optional<std::string> ParseCacheLayout(const Json::Value& raw,
+                                            const std::string& name) {
+    const bool inline_declared = raw.isMember("cache_layout");
+    const bool path_declared = raw.isMember("cache_layout_path");
+    if (!inline_declared && !path_declared) return std::nullopt;
+    if (inline_declared && path_declared) {
+        LOG(ERROR) << "Conflicting cache_layout and cache_layout_path "
+                      "instance_id="
+                   << name;
+        return std::nullopt;
+    }
+    if (inline_declared) {
+        const Json::Value& value = raw["cache_layout"];
+        if (value.isString()) return value.asString();
+        if (value.isObject()) {
+            Json::StreamWriterBuilder writer;
+            writer["indentation"] = "";
+            return Json::writeString(writer, value);
+        }
+        LOG(ERROR) << "Invalid cache_layout instance_id=" << name;
+        return std::nullopt;
+    }
+    const Json::Value& value = raw["cache_layout_path"];
+    if (!value.isString() || value.asString().empty()) {
+        LOG(ERROR) << "Invalid cache_layout_path instance_id=" << name;
+        return std::nullopt;
+    }
+    const std::string path = value.asString();
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        LOG(ERROR) << "Unable to read cache_layout_path instance_id=" << name
+                   << " path=" << path;
+        return std::nullopt;
+    }
+    return std::string(std::istreambuf_iterator<char>(file),
+                       std::istreambuf_iterator<char>());
+}
+
 }  // namespace
 
 std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
@@ -353,8 +394,8 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
                 raw.isMember("engine_http_base_url")) {
                 engine_http_base_url = JsonString(raw, "engine_http_base_url");
             }
-            services.push_back(
-                {std::move(svc), std::move(engine_http_base_url)});
+            services.push_back({std::move(svc), std::move(engine_http_base_url),
+                                ParseCacheLayout(raw, name)});
         }
     }
 

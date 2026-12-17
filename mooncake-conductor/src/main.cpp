@@ -5,7 +5,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
+#include <map>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -61,13 +63,20 @@ int main(int argc, char** argv) {
     const auto versions =
         mooncake::conductor::kvevent::ProbeEngineVersions(config);
     std::vector<mooncake::conductor::common::ServiceConfig> services;
+    std::map<std::string, std::string> declarations;
     services.reserve(config.size());
     for (auto& entry : config) {
+        if (entry.cache_layout) {
+            declarations[mooncake::conductor::kvevent::MakeServiceKey(
+                entry.service.instance_id, entry.service.tenant_id,
+                entry.service.dp_rank)] = std::move(*entry.cache_layout);
+        }
         services.push_back(std::move(entry.service));
     }
     mooncake::conductor::kvevent::EventManager manager(
         std::move(services), http_server_port, rpc_server_port,
         max_blocks_per_context);
+    manager.SetDeploymentDeclarations(std::move(declarations));
 
     if (!manager.StartHTTPServer()) {
         LOG(ERROR) << "Failed to start HTTP server";

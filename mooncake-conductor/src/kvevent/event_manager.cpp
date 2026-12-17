@@ -748,11 +748,101 @@ std::optional<prefixindex::VllmExtraKeyFormat> ExtraKeyFormatFor(
                : prefixindex::VllmExtraKeyFormat::kUntagged;
 }
 
+// A declared deployment is shared by every publisher of one ContextKey. The
+// source and hash domain differ per publisher kind, so they are not compared.
+bool SameDeployment(const prefixindex::SourceLayout& left,
+                    const prefixindex::SourceLayout& right) {
+    return left.layout && right.layout && *left.layout == *right.layout &&
+           left.groups == right.groups && left.objects == right.objects &&
+           left.storage_domain == right.storage_domain;
+}
+
 }  // namespace
 
 std::string MakeServiceKey(const std::string& instance_id,
                            const std::string& tenant_id, int dp_rank) {
     return instance_id + "|" + tenant_id + "|" + std::to_string(dp_rank);
+}
+
+void EventManager::SetDeploymentDeclarations(
+    std::map<std::string, std::string> declarations) {
+    std::unique_lock lock(mu_);
+    declarations_ = std::move(declarations);
+}
+
+void EventManager::ResolveDeclaredContexts() {
+    std::unique_lock lock(mu_);
+    declared_contexts_.clear();
+    resolved_declarations_.clear();
+    if (declarations_.empty()) return;
+
+    std::unordered_map<prefixindex::ContextKey, std::vector<size_t>> by_context;
+    for (size_t index = 0; index < services_.size(); ++index) {
+        by_context[ContextFromService(services_[index])].push_back(index);
+    }
+
+    for (const auto& [context, indexes] : by_context) {
+        std::vector<prefixindex::SglangDeclaration> resolved;
+        resolved.reserve(indexes.size());
+        bool declared = true;
+        std::string failure;
+        for (size_t index : indexes) {
+            const auto& service = services_[index];
+            const auto key = MakeServiceKey(service.instance_id,
+                                            service.tenant_id, service.dp_rank);
+            const auto declaration = declarations_.find(key);
+            if (declaration == declarations_.end()) {
+                declared = false;
+                failure = "service " + key + " declares no cache layout";
+                break;
+            }
+            prefixindex::SglangDeclaration parsed;
+            if (auto error = prefixindex::ResolveSglangDeclaration(
+                    service, declaration->second, &parsed);
+                !error.empty()) {
+                declared = false;
+                failure = "service " + key + ": " + error;
+                break;
+            }
+            resolved.push_back(std::move(parsed));
+        }
+        if (declared) {
+            for (size_t other = 1; other < resolved.size(); ++other) {
+                if (SameDeployment(resolved[0].binding,
+                                   resolved[other].binding)) {
+                    continue;
+                }
+                declared = false;
+                failure = "publishers declare conflicting cache layouts";
+                break;
+            }
+        }
+        if (!declared) {
+            const bool attempted = std::any_of(
+                indexes.begin(), indexes.end(), [&](size_t index) {
+                    const auto& service = services_[index];
+                    return declarations_.contains(
+                        MakeServiceKey(service.instance_id, service.tenant_id,
+                                       service.dp_rank));
+                });
+            if (attempted) {
+                LOG(ERROR) << "Context keeps the ordinary full-prefix path "
+                              "model="
+                           << context.model_name
+                           << " block_size=" << context.block_size
+                           << " tenant=" << context.tenant_id
+                           << " reason=" << failure;
+            }
+            continue;
+        }
+        declared_contexts_.insert(context);
+        for (size_t position = 0; position < indexes.size(); ++position) {
+            const auto& service = services_[indexes[position]];
+            resolved_declarations_[MakeServiceKey(
+                service.instance_id, service.tenant_id, service.dp_rank)] =
+                std::move(resolved[position]);
+        }
+    }
 }
 
 EventManager::EventManager(std::vector<common::ServiceConfig> services,
@@ -791,6 +881,8 @@ std::optional<EngineVersionInfo> EventManager::GetEngineVersion(
 void EventManager::Start(const EngineVersionSnapshot& versions) {
     LOG(INFO) << "Starting KV Event Manager...";
 
+    ResolveDeclaredContexts();
+
     std::vector<common::ServiceConfig> services_snapshot;
     {
         std::shared_lock lock(mu_);
@@ -826,6 +918,15 @@ void EventManager::Start(const EngineVersionSnapshot& versions) {
     LOG(INFO) << "Static KV Event Manager started. Subscriptions success="
               << (services_snapshot.size() - failure_count)
               << " failed=" << failure_count;
+
+    // Store publishers adopted an unavailable layout at subscription time;
+    // drain what they buffered once the declared deployment is active.
+    std::vector<prefixindex::ContextKey> declared;
+    {
+        std::shared_lock lock(mu_);
+        declared.assign(declared_contexts_.begin(), declared_contexts_.end());
+    }
+    for (const auto& context : declared) RefreshMooncakeDeployments(context);
 }
 
 void EventManager::Stop() {
@@ -968,8 +1069,24 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
     // Use ReplayEndpoint directly, fallback to empty if not provided
     const std::string replay_endpoint = svc.replay_endpoint;
 
-    auto layout = prefixindex::ResolveModelLayout(svc);
-    if (layout.layout &&
+    const auto context = ContextFromService(svc);
+    const bool declared = declared_contexts_.contains(context);
+    prefixindex::SglangDeclaration declaration;
+    if (declared) {
+        const auto resolved = resolved_declarations_.find(svc_key);
+        if (resolved == resolved_declarations_.end()) {
+            return {false,
+                    "declared context requires a statically configured cache "
+                    "layout declaration: " +
+                        svc_key};
+        }
+        declaration = resolved->second;
+    }
+
+    // A declaration supersedes the model catalog for this context.
+    auto layout = declared ? prefixindex::SourceLayout{}
+                           : prefixindex::ResolveModelLayout(svc);
+    if ((layout.layout || declared) &&
         svc.publisher_kind == common::PublisherKind::kMooncake) {
         // The declaration identifies the engine's Store domain, whereas a
         // raw object event does not identify its master RPC address. Until
@@ -977,7 +1094,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         // unrelated Store publisher to this hybrid deployment.
         for (const auto& [key, active] : active_configs_) {
             if (active.publisher_kind == common::PublisherKind::kMooncake &&
-                ContextFromService(active) == ContextFromService(svc))
+                ContextFromService(active) == context)
                 return {false,
                         "hybrid deployment requires one unambiguous Mooncake "
                         "publisher per context"};
@@ -988,7 +1105,16 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
                      << svc.model_name
                      << " reason=" << layout.layout->unavailable_reason;
     }
-    auto handler = std::make_shared<KVEventHandler>(this, svc, layout);
+    auto handler_layout = layout;
+    if (declared) {
+        handler_layout = declaration.binding;
+        if (svc.publisher_kind == common::PublisherKind::kMooncake) {
+            // The Store publisher adopts the certified layout once an engine
+            // activates it, and buffers its events until then.
+            handler_layout.layout = declaration.placeholder;
+        }
+    }
+    auto handler = std::make_shared<KVEventHandler>(this, svc, handler_layout);
 
     // Configure ZMQ Client
     zmq::ZMQClientConfig zmq_config;
@@ -1004,30 +1130,61 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
         return {false, "invalid ZMQ config: " + err};
     }
 
+    const bool engine_publisher =
+        svc.publisher_kind == common::PublisherKind::kVllm ||
+        svc.publisher_kind == common::PublisherKind::kSglang;
     bool inserted_registration = false;
-    if (svc.publisher_kind == common::PublisherKind::kVllm ||
-        svc.publisher_kind == common::PublisherKind::kSglang) {
+    auto rollback_registration = [&]() {
+        if (!engine_publisher || (!inserted_registration && !declared)) return;
+        const std::string rollback_error =
+            indexer_.Unregister(context, svc.instance_id, svc.dp_rank);
+        if (!rollback_error.empty()) {
+            LOG(ERROR) << "Registration rollback failed service_key=" << svc_key
+                       << " error=" << rollback_error;
+        }
+    };
+    if (engine_publisher) {
         auto registration = RegistrationFromService(svc);
         registration.extra_key_format = ExtraKeyFormatFor(svc, version);
-        registration.layout = layout.layout;
-        registration.readable_domains = layout.readable_domains;
+        registration.layout =
+            declared ? declaration.placeholder : layout.layout;
+        registration.readable_domains = declared
+                                            ? declaration.binding.readable_domains
+                                            : layout.readable_domains;
         const auto registration_result = indexer_.Register(registration);
         if (!registration_result.error.empty()) {
             return {false, "failed to register prefix context: " +
                                registration_result.error};
         }
         inserted_registration = registration_result.inserted;
+        if (declared) {
+            if (const std::string activation_error =
+                    indexer_.ActivateDeployment(context,
+                                                ProfileFromService(svc),
+                                                declaration.binding,
+                                                svc.instance_id, svc.dp_rank);
+                !activation_error.empty()) {
+                rollback_registration();
+                return {false, "failed to activate the declared cache layout: " +
+                                   activation_error};
+            }
+            LOG(INFO) << "Activated declared cache deployment service_key="
+                      << svc_key
+                      << " layout=" << declaration.binding.layout->id
+                      << " groups=" << declaration.binding.layout->groups.size();
+        }
     } else {
-        if (layout.layout) {
-            if (auto error =
-                    indexer_.BindLayout(ContextFromService(svc),
-                                        ProfileFromService(svc), layout.layout);
+        const auto bound =
+            declared ? declaration.placeholder : layout.layout;
+        if (bound) {
+            if (auto error = indexer_.BindLayout(context,
+                                                ProfileFromService(svc), bound);
                 !error.empty()) {
                 return {false, "failed to bind cache layout: " + error};
             }
         }
         const std::string binding_error = indexer_.ValidateProfileBinding(
-            ContextFromService(svc), ProfileFromService(svc), layout.layout);
+            context, ProfileFromService(svc), bound);
         if (!binding_error.empty() &&
             binding_error != "ContextKey is not registered") {
             return {false,
@@ -1037,14 +1194,7 @@ std::pair<bool, std::string> EventManager::SubscribeToService(
 
     auto client = std::make_shared<zmq::ZMQClient>(zmq_config, handler);
     if (auto err = client->Start(); !err.empty()) {
-        if (inserted_registration) {
-            const std::string rollback_error = indexer_.Unregister(
-                ContextFromService(svc), svc.instance_id, svc.dp_rank);
-            if (!rollback_error.empty()) {
-                LOG(ERROR) << "Registration rollback failed service_key="
-                           << svc_key << " error=" << rollback_error;
-            }
-        }
+        rollback_registration();
         return {false, "failed to start ZMQ client: " + err};
     }
 

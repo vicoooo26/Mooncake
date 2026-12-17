@@ -167,6 +167,172 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
     return "";
 }
 
+std::string ResolveSglangDeclaration(const common::ServiceConfig& service,
+                                     std::string_view declaration,
+                                     SglangDeclaration* result) {
+    if (result == nullptr) return "result is null";
+    const bool sglang = service.hash_profile.strategy == "sglang" ||
+                        service.hash_profile.strategy == "sglang_bigram";
+    if (!sglang || (service.publisher_kind != common::PublisherKind::kSglang &&
+                    service.publisher_kind != common::PublisherKind::kMooncake))
+        return "unsupported SGLang deployment";
+    if (declaration.empty() || declaration.size() > 65536)
+        return "cache layout declaration must contain at most 65536 bytes";
+    Json::CharReaderBuilder builder;
+    builder["rejectDupKeys"] = true;
+    Json::Value root;
+    std::string error;
+    const std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+    if (!reader->parse(declaration.data(),
+                       declaration.data() + declaration.size(), &root,
+                       &error) ||
+        !root.isObject())
+        return "invalid cache layout JSON";
+    auto positive = [](const Json::Value& value) {
+        return value.isInt64() && value.asInt64() > 0;
+    };
+    if (!root["format"].isString() ||
+        root["format"].asString() != "sglang-hybrid-v1")
+        return "unsupported cache layout format";
+    if (!root["layout_id"].isString() ||
+        root["layout_id"].asString().empty() ||
+        root["layout_id"].asString().size() > 256)
+        return "invalid layout_id";
+    if (!positive(root["hash_unit_tokens"]) ||
+        root["hash_unit_tokens"].asInt64() != service.block_size)
+        return "hash_unit_tokens must equal the registered block size";
+    if (!positive(root["alignment_tokens"]) ||
+        root["alignment_tokens"].asInt64() % service.block_size != 0)
+        return "invalid alignment_tokens";
+    if (!root["storage_domain"].isString() ||
+        root["storage_domain"].asString().empty())
+        return "invalid storage_domain";
+    // The hash field is isolated by the fixed prefix and suffix, so the prefix
+    // must end at the separator that precedes it.
+    if (!root["key_prefix"].isString() ||
+        root["key_prefix"].asString().empty() ||
+        !root["key_prefix"].asString().ends_with('_'))
+        return "key_prefix must be a nonempty string ending with '_'";
+    if (!root["groups"].isArray() || root["groups"].empty() ||
+        root["groups"].size() > 128)
+        return "invalid cache groups";
+
+    const std::string key_prefix = root["key_prefix"].asString();
+    auto layout = std::make_shared<CacheLayout>();
+    layout->id = root["layout_id"].asString();
+    layout->hash_unit_tokens = service.block_size;
+    layout->alignment_tokens = root["alignment_tokens"].asInt64();
+    layout->hash_domains = {HashDomain::kSglangStorage,
+                            HashDomain::kSglangEvent};
+    SourceLayout binding;
+    binding.layout = layout;
+    binding.storage_domain = root["storage_domain"].asString();
+    binding.readable_domains.insert(binding.storage_domain);
+    if (service.publisher_kind == common::PublisherKind::kSglang) {
+        binding.source = LayoutSource::kSglang;
+        binding.hash_domain = HashDomain::kSglangEvent;
+    } else {
+        binding.source = LayoutSource::kMooncake;
+        binding.hash_domain = HashDomain::kSglangStorage;
+    }
+
+    std::set<std::string> namespaces;
+    bool dense_kv_group = false;
+    for (const auto& item : root["groups"]) {
+        if (!item.isObject() || !item["group_idx"].isInt64() ||
+            item["group_idx"].asInt64() < 0 || !item["kind"].isString() ||
+            item["kind"].asString().empty() || !item["match"].isString() ||
+            !item["required"].isBool() || !positive(item["block_tokens"]) ||
+            !positive(item["alignment_tokens"]) || !item["parts"].isArray() ||
+            item["parts"].empty() || item["parts"].size() > 256)
+            return "invalid cache group declaration";
+        const auto id = item["group_idx"].asInt64();
+        const auto slot = layout->groups.size();
+        if (!binding.groups.emplace(id, slot).second)
+            return "duplicate deployment group";
+        CacheGroupLayout group;
+        group.id = std::to_string(id);
+        group.event_kind = item["kind"].asString();
+        group.block_tokens = item["block_tokens"].asInt64();
+        group.alignment_tokens = item["alignment_tokens"].asInt64();
+        group.required = item["required"].asBool();
+        const auto match = item["match"].asString();
+        if (match == "dense") {
+            group.match = MatchPolicy::kDense;
+        } else if (match == "checkpoint") {
+            group.match = MatchPolicy::kCheckpoint;
+        } else {
+            return "unsupported group match policy";
+        }
+        // Engine page events resolve to group zero and certify only a dense
+        // group; a checkpoint or window group there can never be completed.
+        if (id == 0) {
+            if (group.match != MatchPolicy::kDense)
+                return "group zero must be the dense KV group";
+            dense_kv_group = true;
+        }
+        group.parts.clear();
+        for (Json::ArrayIndex part_id = 0; part_id < item["parts"].size();
+             ++part_id) {
+            const auto& part = item["parts"][part_id];
+            if (!part.isObject() || !part["key_suffix"].isString())
+                return "invalid object part";
+            const auto suffix = part["key_suffix"].asString();
+            if (suffix.empty() || !suffix.starts_with('_') ||
+                suffix.size() > 256 ||
+                key_prefix.size() + suffix.size() > 1024)
+                return "invalid object key suffix";
+            if (!namespaces.emplace(key_prefix + suffix).second)
+                return "duplicate object namespace";
+            binding.objects.push_back({.key_prefix = key_prefix,
+                                       .key_suffix = suffix,
+                                       .group = slot,
+                                       .part = group.parts.size()});
+            group.parts.push_back(suffix);
+        }
+        layout->groups.push_back(std::move(group));
+    }
+    if (!dense_kv_group) return "group zero must declare the dense KV group";
+    // A key that ends with one declared suffix also ends with every shorter
+    // suffix nested inside it, so such a pair cannot be attributed to one part.
+    std::set<std::string> suffixes;
+    for (const auto& object : binding.objects) {
+        suffixes.insert(object.key_suffix);
+    }
+    for (const auto& suffix : suffixes) {
+        for (size_t start = 1; start < suffix.size(); ++start) {
+            if (suffixes.contains(suffix.substr(start)))
+                return "ambiguous object key suffix";
+        }
+    }
+    if (auto validation = ValidateCacheLayout(*layout); !validation.empty())
+        return validation;
+    if (auto validation =
+            ValidateLayoutProfile(*layout, service.hash_profile);
+        !validation.empty())
+        return validation;
+
+    // The context registers this unavailable layout so every publisher of the
+    // ContextKey joins one grouped index before the first activation.
+    auto placeholder = std::make_shared<CacheLayout>();
+    placeholder->id = layout->id;
+    placeholder->hash_unit_tokens = layout->hash_unit_tokens;
+    placeholder->alignment_tokens = layout->hash_unit_tokens;
+    placeholder->hash_domains = layout->hash_domains;
+    placeholder->unavailable_reason =
+        "awaiting the declared sglang-hybrid-v1 deployment layout";
+    if (auto validation = ValidateCacheLayout(*placeholder); !validation.empty())
+        return validation;
+    if (auto validation =
+            ValidateLayoutProfile(*placeholder, service.hash_profile);
+        !validation.empty())
+        return validation;
+
+    result->placeholder = std::move(placeholder);
+    result->binding = std::move(binding);
+    return "";
+}
+
 std::string ValidateVllmGroup(std::optional<int64_t> group) {
     if (group.has_value() && *group != 0) {
         return "only cache group zero is supported";
