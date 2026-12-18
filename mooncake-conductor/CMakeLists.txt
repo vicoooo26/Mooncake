@@ -73,6 +73,7 @@ add_library(
   src/prefixindex/layout_parser.cpp
   src/prefixindex/hybrid_index.cpp
   src/prefixindex/prefix_indexer.cpp
+  src/prefixindex/store_probe.cpp
   src/zmq/msg_decoder.cpp
   src/zmq/msgpack_reader.cpp
   src/zmq/zmq_client.cpp

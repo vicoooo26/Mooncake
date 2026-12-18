@@ -17,6 +17,7 @@ add_executable(
   prefix_indexer_test.cpp
   special_kv_test.cpp
   sglang_layout_declaration_test.cpp
+  hybrid_store_probe_test.cpp
   msgpack_reader_test.cpp
   msg_decoder_test.cpp
   zmq_client_test.cpp

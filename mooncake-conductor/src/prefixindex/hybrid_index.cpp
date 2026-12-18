@@ -230,13 +230,101 @@ uint8_t HybridIndex::Presence(ProjectedPrefix hash, HashDomain domain,
     return mask;
 }
 
+int64_t HybridIndex::ProbeDiskBoundary(const CacheLayout& layout,
+                                       const SourceLayout& deployment,
+                                       const std::vector<HashBlock>& storage_chain,
+                                       size_t count, const StoreProbe* probe,
+                                       std::string* error) const {
+    if (probe == nullptr || count == 0 || storage_chain.size() < count)
+        return -1;
+    std::vector<size_t> part_counts(layout.groups.size(), 0);
+    for (const auto& rule : deployment.objects) {
+        if (rule.group >= layout.groups.size()) return -1;
+        part_counts[rule.group] = std::max(part_counts[rule.group], rule.part + 1);
+    }
+    for (size_t slot = 0; slot < layout.groups.size(); ++slot) {
+        const auto& group = layout.groups[slot];
+        if (!group.required) continue;
+        if (group.match == MatchPolicy::kWindow) {
+            if (error) *error = "window groups cannot be probed";
+            return -1;
+        }
+        if (part_counts[slot] == 0) {
+            if (error) *error = "required group declares no object keys";
+            return -1;
+        }
+    }
+
+    const size_t rules = deployment.objects.size();
+    std::vector<std::string> keys;
+    keys.reserve(count * rules);
+    for (size_t i = 0; i < count; ++i) {
+        const std::string hash = DigestToHex(storage_chain[i].digest);
+        for (const auto& rule : deployment.objects)
+            keys.push_back(rule.key_prefix + hash + rule.key_suffix);
+    }
+    std::vector<char> present;
+    if (auto failure = probe->BatchExists(keys, &present); !failure.empty()) {
+        if (error) *error = std::move(failure);
+        return -1;
+    }
+    if (present.size() != keys.size()) {
+        if (error) *error = "probe returned an unexpected result size";
+        return -1;
+    }
+
+    // Same recovery rule as the event index: a dense group needs every page
+    // from the start, a checkpoint group needs its complete object set at the
+    // boundary itself, and required groups are joint.
+    std::vector<char> dense(layout.groups.size(), 1);
+    int64_t longest = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t boundary =
+            static_cast<int64_t>(i + 1) * layout.hash_unit_tokens;
+        bool joint = true;
+        for (size_t slot = 0; slot < layout.groups.size(); ++slot) {
+            const auto& group = layout.groups[slot];
+            if (!group.required) continue;
+            bool complete = true;
+            for (size_t r = 0; r < rules; ++r) {
+                if (deployment.objects[r].group != slot) continue;
+                if (!present[i * rules + r]) {
+                    complete = false;
+                    break;
+                }
+            }
+            if (group.match == MatchPolicy::kCheckpoint) {
+                if (!complete || boundary % group.alignment_tokens != 0)
+                    joint = false;
+                continue;
+            }
+            const size_t stride = static_cast<size_t>(
+                group.block_tokens / layout.hash_unit_tokens);
+            if ((i + 1) % stride != 0) {
+                joint = false;
+                continue;
+            }
+            dense[slot] = dense[slot] && complete;
+            if (!dense[slot] || boundary % group.alignment_tokens != 0)
+                joint = false;
+        }
+        if (joint && boundary % layout.alignment_tokens == 0) longest = boundary;
+        // A dense hole ends every later boundary, so nothing further can match.
+        if (std::any_of(dense.begin(), dense.end(), [](char ok) { return !ok; }))
+            break;
+    }
+    return longest;
+}
+
 std::map<std::string, CacheHitResult> HybridIndex::Query(
     const ContextState& state, const ContextKey& context,
     std::span<const int32_t> token_ids, const std::optional<std::string>& salt,
-    const std::optional<std::string>& filter) const {
+    const std::optional<std::string>& filter,
+    const std::map<std::string, std::shared_ptr<StoreProbe>>& probes) const {
     std::map<std::string, CacheHitResult> results;
     std::shared_lock layout_lock(state.mutex);
     const auto layout = layout_;
+    const auto deployment = deployment_;
     // Requires the state lock. A complete required group cannot be present
     // in an empty index, so cold queries need no token hashing at all.
     const auto zero_results = [&]() {
@@ -250,8 +338,17 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         }
         return results;
     };
-    if (!layout->unavailable_reason.empty() || blocks_.empty())
+    // A probed deployment answers from the Store itself, so an index that lost
+    // its events to a restart no longer forces a zero answer.
+    const StoreProbe* probe = nullptr;
+    if (deployment && layout->unavailable_reason.empty()) {
+        const auto entry = probes.find(deployment->storage_domain);
+        if (entry != probes.end()) probe = entry->second.get();
+    }
+    if (probe == nullptr &&
+        (!layout->unavailable_reason.empty() || blocks_.empty()))
         return zero_results();
+
     const auto extra_key_format =
         DependsOnExtraKeyFormat(state.profile, context, salt)
             ? state.extra_key_format.value_or(VllmExtraKeyFormat::kUntagged)
@@ -336,6 +433,22 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
         }
         if (hashes[domain].size() < count) return {};
     }
+    // Probing talks to the Store, so it stays outside the state lock.
+    int64_t probed_disk = -1;
+    if (probe != nullptr) {
+        const auto storage = hashes.find(HashDomain::kSglangStorage);
+        if (storage != hashes.end()) {
+            std::string error;
+            probed_disk = ProbeDiskBoundary(*layout, *deployment,
+                                            storage->second, count, probe,
+                                            &error);
+            if (probed_disk < 0 && !error.empty()) {
+                LOG(ERROR) << "Store probe failed; reporting the event index "
+                              "instead: "
+                           << error;
+            }
+        }
+    }
     std::shared_lock lock(state.mutex);
     for (const auto& [instance, ranks] : state.instance_ranks) {
         if (filter && *filter != instance) continue;
@@ -409,6 +522,12 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
             }
             RankCacheHitResult matched{longest[0], longest[1], longest[2],
                                        longest[3]};
+            // The Store is the authority for the disk tier: its objects are
+            // what an engine can actually restore.
+            if (probed_disk >= 0 &&
+                reader->second.contains(deployment->storage_domain)) {
+                matched.disk = probed_disk;
+            }
             result.rank_matches.emplace(rank, matched);
             result.dp.emplace(rank, matched.device);
             result.device = std::max(result.device, matched.device);

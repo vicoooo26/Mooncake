@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "conductor/prefixindex/store_probe.h"
 #include "conductor/prefixindex/types.h"
 
 namespace mooncake::conductor::prefixindex {
@@ -157,6 +158,14 @@ class PrefixCacheTable {
         std::optional<std::string> cache_salt = std::nullopt,
         std::optional<std::string> instance_filter = std::nullopt) const;
 
+    // Store probes per storage domain, keyed by the `storage_domain` of a
+    // declared cache layout. Call before serving queries; a domain without a
+    // probe keeps the event-index answer for its disk tier.
+    void SetStoreProbes(
+        std::map<std::string, std::shared_ptr<StoreProbe>> probes) {
+        store_probes_ = std::move(probes);
+    }
+
     GlobalView GetGlobalView() const;
 
    private:
@@ -169,6 +178,7 @@ class PrefixCacheTable {
     std::unordered_map<ContextKey, std::shared_ptr<ContextState>> contexts_;
     // Set at construction and copied into each context when it is registered.
     size_t block_limit_ = kDefaultMaxBlocks;
+    std::map<std::string, std::shared_ptr<StoreProbe>> store_probes_;
 };
 
 }  // namespace mooncake::conductor::prefixindex

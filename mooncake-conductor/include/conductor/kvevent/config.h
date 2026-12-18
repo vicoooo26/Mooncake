@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -40,8 +41,13 @@ struct StaticServiceConfig {
 //    cache_layout_path (file contents) becomes its cache_layout declaration;
 //    an unreadable or conflicting value logs an error and leaves the service
 //    without one.
+//  - *storage_probe_endpoints (when non-null) is filled from the file's
+//    storage_probe_endpoints object, which maps a declared layout's
+//    storage_domain to the Store admin base URL used to probe object
+//    existence at query time; invalid entries are logged and dropped.
 std::vector<StaticServiceConfig> ParseConfig(
     int* http_server_port, int* rpc_server_port,
-    size_t* max_blocks_per_context = nullptr);
+    size_t* max_blocks_per_context = nullptr,
+    std::map<std::string, std::string>* storage_probe_endpoints = nullptr);
 
 }  // namespace mooncake::conductor::kvevent

@@ -953,7 +953,7 @@ std::map<std::string, CacheHitResult> PrefixCacheTable::Query(
 
     if (state->hybrid) {
         return state->hybrid->Query(*state, context, token_ids, cache_salt,
-                                    instance_filter);
+                                    instance_filter, store_probes_);
     }
 
     // Resolve the optional filter and copy rank sets before probing. The copies

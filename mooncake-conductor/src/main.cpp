@@ -16,6 +16,7 @@
 #include "conductor/kvevent/engine_version.h"
 #include "conductor/kvevent/event_manager.h"
 #include "conductor/prefixindex/prefix_indexer.h"
+#include "conductor/prefixindex/store_probe.h"
 
 namespace {
 
@@ -54,8 +55,10 @@ int main(int argc, char** argv) {
     // the config file may override it, and 0 disables capacity eviction.
     size_t max_blocks_per_context =
         mooncake::conductor::prefixindex::kDefaultMaxBlocks;
+    std::map<std::string, std::string> storage_probe_endpoints;
     auto config = mooncake::conductor::kvevent::ParseConfig(
-        &http_server_port, &rpc_server_port, &max_blocks_per_context);
+        &http_server_port, &rpc_server_port, &max_blocks_per_context,
+        &storage_probe_endpoints);
     LOG(INFO) << "Prefix index capacity max_blocks_per_context="
               << max_blocks_per_context
               << (max_blocks_per_context == 0 ? " (unlimited)" : "");
@@ -77,6 +80,13 @@ int main(int argc, char** argv) {
         std::move(services), http_server_port, rpc_server_port,
         max_blocks_per_context);
     manager.SetDeploymentDeclarations(std::move(declarations));
+    manager.GetIndexer()->SetStoreProbes(
+        mooncake::conductor::prefixindex::CreateStoreProbes(
+            storage_probe_endpoints));
+    for (const auto& [domain, endpoint] : storage_probe_endpoints) {
+        LOG(INFO) << "Store probe configured storage_domain=" << domain
+                  << " endpoint=" << endpoint;
+    }
 
     if (!manager.StartHTTPServer()) {
         LOG(ERROR) << "Failed to start HTTP server";

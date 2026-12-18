@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "conductor/prefixindex/cache_layout.h"
+#include "conductor/prefixindex/store_probe.h"
 #include "conductor/prefixindex/types.h"
 
 namespace mooncake::conductor::prefixindex {
@@ -60,7 +61,9 @@ class HybridIndex {
         const ContextState& state, const ContextKey& context,
         std::span<const int32_t> token_ids,
         const std::optional<std::string>& salt,
-        const std::optional<std::string>& instance_filter) const;
+        const std::optional<std::string>& instance_filter,
+        const std::map<std::string, std::shared_ptr<StoreProbe>>& probes)
+        const;
 
    private:
     struct DomainPrefix {
@@ -98,6 +101,14 @@ class HybridIndex {
     uint8_t Presence(ProjectedPrefix prefix, HashDomain domain, size_t group,
                      const std::string& instance, int64_t rank,
                      const std::set<std::string>& domains) const;
+    // Longest Store-recoverable prefix from live object existence. Returns a
+    // negative value when the deployment cannot be probed; *error explains a
+    // failed probe.
+    int64_t ProbeDiskBoundary(const CacheLayout& layout,
+                              const SourceLayout& deployment,
+                              const std::vector<HashBlock>& storage_chain,
+                              size_t count, const StoreProbe* probe,
+                              std::string* error) const;
 
     std::shared_ptr<const CacheLayout> layout_;
     std::optional<SourceLayout> deployment_;

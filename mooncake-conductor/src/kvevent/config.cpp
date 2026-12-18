@@ -276,9 +276,10 @@ std::optional<std::string> ParseCacheLayout(const Json::Value& raw,
 
 }  // namespace
 
-std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
-                                             int* rpc_server_port,
-                                             size_t* max_blocks_per_context) {
+std::vector<StaticServiceConfig> ParseConfig(
+    int* http_server_port, int* rpc_server_port,
+    size_t* max_blocks_per_context,
+    std::map<std::string, std::string>* storage_probe_endpoints) {
     const std::string config_path =
         common::LoadEnv("CONDUCTOR_CONFIG_PATH", DefaultConductorConfigPath());
 
@@ -321,9 +322,29 @@ std::vector<StaticServiceConfig> ParseConfig(int* http_server_port,
         *max_blocks_per_context = static_cast<size_t>(parsed);
     }
 
+    if (storage_probe_endpoints != nullptr &&
+        cfg.isMember("storage_probe_endpoints")) {
+        const Json::Value& endpoints = cfg["storage_probe_endpoints"];
+        if (!endpoints.isObject()) {
+            LOG(ERROR) << "Invalid storage_probe_endpoints; expected an "
+                          "object of storage_domain to admin base URL";
+        } else {
+            for (const auto& domain : endpoints.getMemberNames()) {
+                const Json::Value& url = endpoints[domain];
+                if (domain.empty() || !url.isString() ||
+                    !(url.asString().starts_with("http://") ||
+                      url.asString().starts_with("https://"))) {
+                    LOG(ERROR) << "Invalid storage probe endpoint domain="
+                               << domain;
+                    continue;
+                }
+                storage_probe_endpoints->emplace(domain, url.asString());
+            }
+        }
+    }
+
     std::vector<StaticServiceConfig> services;
-    const Json::Value& instances = cfg["kvevent_instance"];
-    if (instances.isObject()) {
+    const Json::Value& instances = cfg["kvevent_instance"];    if (instances.isObject()) {
         for (const auto& name : instances.getMemberNames()) {
             const Json::Value& raw = instances[name];
             if (!raw.isObject()) {
